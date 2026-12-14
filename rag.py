@@ -1,9 +1,11 @@
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 import requests
+from rank_bm25 import BM25Okapi
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
@@ -84,6 +86,66 @@ def retrieve(query: str, index: list[dict], top_k: int = TOP_K) -> list[dict]:
         scored.append((score, item))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [{"score": round(s, 4), **item} for s, item in scored[:top_k]]
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase word tokenization shared by the BM25 corpus and queries.
+
+    The same function must be used for both; mismatched tokenization silently
+    degrades BM25 scores.
+    """
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def build_bm25_index(records: list[dict]) -> BM25Okapi:
+    """Build a BM25Okapi index over the same ordered record list as the
+    embedding index. rank_bm25 returns scores positionally aligned with the
+    corpus, so callers must keep BM25 index and embedding index in the same
+    order."""
+    if not records:
+        raise ValueError("Cannot build a BM25 index from zero records.")
+    return BM25Okapi([tokenize(r["text"]) for r in records])
+
+
+def bm25_retrieve(query: str, index: list[dict], bm25: BM25Okapi, top_k: int = TOP_K) -> list[dict]:
+    """Return top_k chunks ranked by BM25 lexical score."""
+    scores = bm25.get_scores(tokenize(query))
+    order = sorted(range(len(index)), key=lambda i: float(scores[i]), reverse=True)[:top_k]
+    return [{"score": round(float(scores[i]), 4), **index[i]} for i in order]
+
+
+def hybrid_retrieve(query: str, index: list[dict], bm25: BM25Okapi, top_k: int = TOP_K) -> list[dict]:
+    """Intersect embedding and BM25 top-k sets: a chunk is returned only if
+    both retrievers rank it in their top_k. If the intersection is empty,
+    fall back to the union so the request still returns context. Final results
+    are ordered by embedding cosine score."""
+    query_vec = get_embeddings([query])[0]
+    emb_scores = [cosine_similarity(query_vec, r["embedding"]) for r in index]
+    emb_order = sorted(range(len(index)), key=lambda i: emb_scores[i], reverse=True)[:top_k]
+    emb_pos = set(emb_order)
+
+    bm25_scores = bm25.get_scores(tokenize(query))
+    bm25_order = sorted(range(len(index)), key=lambda i: float(bm25_scores[i]), reverse=True)[:top_k]
+    bm25_pos = set(bm25_order)
+
+    if emb_pos & bm25_pos:
+        final_pos = emb_pos & bm25_pos
+        matched_by = "both"
+    else:
+        final_pos = emb_pos | bm25_pos
+        matched_by = "fallback"
+
+    ordered = sorted(final_pos, key=lambda i: emb_scores[i], reverse=True)
+    return [
+        {
+            "score": round(emb_scores[i], 4),
+            "emb_score": round(emb_scores[i], 4),
+            "bm25_score": round(float(bm25_scores[i]), 4),
+            "matched_by": matched_by,
+            **index[i],
+        }
+        for i in ordered
+    ]
 
 
 def ask_llm(query: str, contexts: list[dict], model: str = LLM_MODEL) -> str:
